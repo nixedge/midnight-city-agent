@@ -2,5 +2,9 @@ target
 result
 .direnv
 .env
+.env~
+.gitignore~
 .claude/settings.local.json
 midnight-city-direct-control*
+memory/
+agent.log

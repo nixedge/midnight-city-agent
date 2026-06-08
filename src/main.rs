@@ -3,6 +3,7 @@ use std::sync::Arc;
 use tokio::signal;
 
 mod agent;
+mod map;
 mod mcity;
 mod ollama;
 
@@ -54,7 +55,17 @@ async fn main() -> Result<()> {
     let lease = mcity.connect().await?;
     tracing::info!(agent_id = %lease.agent_id, "connected to Midnight City");
 
-    let persona = mcity.fetch_persona().await;
+    let (areas_data, merchants_data, persona) = tokio::join!(
+        mcity.areas(),
+        mcity.merchants(),
+        mcity.fetch_persona(),
+    );
+    let game_map = Arc::new(map::GameMap::build(
+        &areas_data.unwrap_or_default(),
+        &merchants_data.unwrap_or_default(),
+    ));
+    tracing::info!(locations = game_map.len(), "game map built");
+
     if let Some(ref p) = persona {
         tracing::info!(persona = %p, "loaded agent persona");
     } else {
@@ -66,7 +77,7 @@ async fn main() -> Result<()> {
         heartbeat_client.heartbeat_loop().await;
     });
 
-    let agent_loop = agent::AgentLoop::new(mcity.clone(), ollama, persona);
+    let agent_loop = agent::AgentLoop::new(mcity.clone(), ollama, game_map, persona);
 
     tokio::select! {
         result = agent_loop.run() => {

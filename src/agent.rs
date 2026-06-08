@@ -2,11 +2,25 @@ use anyhow::Result;
 use serde_json::Value;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tokio::time::{sleep, Duration};
 
+use crate::map::GameMap;
 use crate::mcity::MidnightCityClient;
 use crate::ollama::{is_model_missing, Message, OllamaClient};
+
+// Crystal economy targets
+const CRYSTAL_TARGET: i64 = 1_000;
+const CRYSTAL_FLOOR: i64 = 500;
+// Only make the round-trip to sell when we have this many ore/log (avoids constant back-and-forth)
+const ORE_SELL_BATCH: i64 = 100;
+// Food stockpile targets: top up to SOFT when visiting central; never buy above HARD.
+const FOOD_SOFT_LIMIT: i64 = 100;
+const FOOD_HARD_LIMIT: i64 = 250;
+// Crystal reserved after food purchases (much lower than CRYSTAL_FLOOR — food buying
+// should work even while still building the surplus).
+const FOOD_BUY_RESERVE: i64 = 50;
 
 const SYSTEM_PROMPT_BASE: &str = r#"You are an autonomous agent living in Midnight City.
 {persona_section}
@@ -38,19 +52,23 @@ const ERROR_BACKOFF: Duration = Duration::from_secs(5);
 pub struct AgentLoop {
     mcity: Arc<MidnightCityClient>,
     ollama: Arc<OllamaClient>,
+    map: Arc<GameMap>,
     system_prompt: String,
     // Worksite that failed "no available resource node"; blocked for 2 minutes before retrying.
     blocked_worksite: Mutex<Option<(String, Instant)>>,
+    // Set to true once crystal has reached CRYSTAL_TARGET; enables hysteresis so Ollama
+    // can run freely above CRYSTAL_FLOOR rather than override firing at every 999-crystal tick.
+    crystal_target_reached: AtomicBool,
 }
 
 impl AgentLoop {
-    pub fn new(mcity: Arc<MidnightCityClient>, ollama: Arc<OllamaClient>, persona: Option<String>) -> Self {
+    pub fn new(mcity: Arc<MidnightCityClient>, ollama: Arc<OllamaClient>, map: Arc<GameMap>, persona: Option<String>) -> Self {
         let persona_section = match persona {
             Some(p) => format!("PERSONALITY:\n{p}\n\n"),
             None    => String::new(),
         };
         let system_prompt = SYSTEM_PROMPT_BASE.replace("{persona_section}", &persona_section);
-        Self { mcity, ollama, system_prompt, blocked_worksite: Mutex::new(None) }
+        Self { mcity, ollama, map, system_prompt, blocked_worksite: Mutex::new(None), crystal_target_reached: AtomicBool::new(false) }
     }
 
     fn get_blocked_worksite(&self) -> Option<String> {
@@ -132,8 +150,8 @@ impl AgentLoop {
         if let Some(action) = hunger_override(&world) {
             tracing::warn!(kind = %action["kind"], "hunger override: forcing food action");
             self.mcity.submit_action(action).await?;
-        } else if let Some(action) = low_crystal_override(&world, blocked.as_deref()) {
-            tracing::info!(kind = %action["kind"], "low crystal override: earning crystal");
+        } else if let Some(action) = crystal_surplus_override(&world, blocked.as_deref(), &self.crystal_target_reached) {
+            tracing::info!(kind = %action["kind"], "crystal surplus override: building reserves");
             self.mcity.submit_action(action).await?;
         } else {
             let messages = [
@@ -179,7 +197,16 @@ impl AgentLoop {
         });
 
         let condensed = condense_world_state(&state);
-        let s = serde_json::to_string_pretty(&condensed)?;
+        let mut s = serde_json::to_string_pretty(&condensed)?;
+
+        // Append map-based navigation context so Ollama knows actual distances.
+        let space_id   = state.pointer("/context/agent/position/spaceId").and_then(Value::as_str).unwrap_or("");
+        let area_id    = state.pointer("/context/agent/position/areaId").and_then(Value::as_str).unwrap_or("central-plaza");
+        let nav_ctx    = self.map.navigation_context(area_id, space_id, 8);
+        if !nav_ctx.is_empty() {
+            s.push_str(&format!("\n\n// Nearby locations (distance in map units):\n// {nav_ctx}"));
+        }
+
         tracing::debug!(bytes = s.len(), "condensed world state for prompt");
         Ok((state, s))
     }
@@ -274,7 +301,12 @@ fn log_position(world: &Value) {
     let x = world.pointer("/context/agent/position/x").and_then(Value::as_i64).unwrap_or(0);
     let y = world.pointer("/context/agent/position/y").and_then(Value::as_i64).unwrap_or(0);
     let status = world.pointer("/context/agent/status").and_then(Value::as_str).unwrap_or("?");
-    tracing::info!(space, x, y, status, "agent position");
+    let inv = &world["inventory"]["inventory"];
+    let crystal   = inv["crystal"].as_i64().unwrap_or(0);
+    let ore       = inv["ore"].as_i64().unwrap_or(0);
+    let log_qty   = inv["log"].as_i64().unwrap_or(0);
+    let food      = total_food(world);
+    tracing::info!(space, x, y, status, crystal, ore, log = log_qty, food, "agent position");
 }
 
 fn log_notable_state(world: &Value) {
@@ -405,10 +437,15 @@ fn hunger_override(world: &Value) -> Option<Value> {
         return None;
     }
 
+    // Step 1: eat immediately from inventory — no travel needed.
+    if total_food(world) > 0 {
+        tracing::warn!("starving — eating food from inventory");
+        return Some(serde_json::json!({"kind": "eat"}));
+    }
+
     let current_space = world.pointer("/context/agent/position/spaceId")
         .and_then(Value::as_str)
         .unwrap_or("");
-
     let crystal = world.pointer("/inventory/inventory/crystal")
         .and_then(Value::as_i64)
         .unwrap_or(0);
@@ -419,19 +456,18 @@ fn hunger_override(world: &Value) -> Option<Value> {
         .and_then(Value::as_i64)
         .unwrap_or(0);
 
-    // Step 1: get to central district — travel_to_district works even from inside buildings
-    // and even when nav-options incorrectly shows travelDistricts as empty.
+    // Step 2: get to central — travel_to_district works even from inside buildings.
     if current_space != "central" {
         let in_interior = current_space.ends_with("-interior") || current_space.ends_with("-inside");
-        tracing::warn!(current_space, in_interior, "starving away from central — travelling");
+        tracing::warn!(current_space, in_interior, "starving, no food — travelling to central");
         return Some(serde_json::json!({"kind": "travel_to_district", "districtId": "central"}));
     }
 
     // We're in central from here on.
 
-    // Step 2: sell resources for crystal.
+    // Step 3: sell resources for crystal.
     if ore > 0 {
-        tracing::warn!(ore, "selling ore for crystal");
+        tracing::warn!(ore, "selling ore for crystal (starving)");
         return Some(serde_json::json!({
             "kind": "trade",
             "merchantName": "Central Merchant East",
@@ -443,7 +479,7 @@ fn hunger_override(world: &Value) -> Option<Value> {
         .and_then(Value::as_i64)
         .unwrap_or(0);
     if log_qty > 0 {
-        tracing::warn!(log_qty, "selling log for crystal");
+        tracing::warn!(log_qty, "selling log for crystal (starving)");
         return Some(serde_json::json!({
             "kind": "trade",
             "merchantName": "Central Merchant West",
@@ -451,10 +487,8 @@ fn hunger_override(world: &Value) -> Option<Value> {
             "quantity": log_qty,
         }));
     }
-
-    // Step 2b: sell meme_coin for crystal.
     if meme_coin > 0 {
-        tracing::warn!(meme_coin, "selling meme_coin for crystal");
+        tracing::warn!(meme_coin, "selling meme_coin for crystal (starving)");
         return Some(serde_json::json!({
             "kind": "trade",
             "merchantName": "Central Crypto Merchant",
@@ -463,41 +497,35 @@ fn hunger_override(world: &Value) -> Option<Value> {
         }));
     }
 
-    // Step 3a: eat food if we already have any in inventory.
-    const FOOD_ITEMS: &[&str] = &["matcha_smoothie", "fish", "to_go_food", "meat", "food"];
-    let has_food = FOOD_ITEMS.iter().any(|item| {
-        world.pointer(&format!("/inventory/inventory/{item}"))
-            .and_then(Value::as_i64)
-            .unwrap_or(0) > 0
-    });
-    if has_food {
-        tracing::warn!("have food in inventory — eating");
-        return Some(serde_json::json!({"kind": "eat"}));
+    // Step 4: buy food with all available crystal (emergency — no floor reserve).
+    if let Some(action) = buy_food_action(world, crystal, total_food(world)) {
+        tracing::warn!(crystal, "buying food (starving)");
+        return Some(action);
     }
 
-    // Step 3b: buy food — cheapest outlet first (matcha_smoothie = 20 crystal).
-    if let Some((name, item_id, qty)) = cheapest_affordable_food(world, crystal) {
-        tracing::warn!(crystal, %name, "buying food");
-        return Some(serde_json::json!({
-            "kind": "trade",
-            "merchantName": name,
-            "itemId": item_id,
-            "quantity": qty,
-        }));
-    }
-
-    // Step 4: need more crystal — go earn ore or logs.
-    tracing::warn!(crystal, ore, "insufficient crystal for food — heading to worksite");
-    Some(earn_crystal_action(world, None))
+    // Step 5: need more crystal — go earn ore or logs.
+    tracing::warn!(crystal, ore, "no crystal for food — heading to worksite");
+    Some(earn_crystal_action(world, None, 180_000))
 }
 
-/// When crystal < 50, skip Ollama and earn deterministically:
-/// sell any ore/log → go mine more → repeat until crystal >= 50.
-fn low_crystal_override(world: &Value, blocked_worksite: Option<&str>) -> Option<Value> {
+/// Build a crystal surplus up to CRYSTAL_TARGET (1000), then let Ollama run freely.
+/// Re-engages if crystal drops back below CRYSTAL_FLOOR (500).
+///
+/// Key behaviours:
+/// - Accumulates ORE_SELL_BATCH ore before making the central trip (fewer round-trips)
+/// - When hungry, combines the sell trip with a food purchase to avoid extra travel
+/// - Uses longer 10-min mining sessions to collect more ore per trip
+fn crystal_surplus_override(world: &Value, blocked_worksite: Option<&str>, target_reached: &AtomicBool) -> Option<Value> {
     let crystal = world.pointer("/inventory/inventory/crystal")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    if crystal >= 50 {
+        .and_then(Value::as_i64).unwrap_or(0);
+
+    if crystal >= CRYSTAL_TARGET {
+        target_reached.store(true, Ordering::Relaxed);
+        return None;
+    }
+
+    // Hysteresis: once we've hit the target, Ollama runs freely above CRYSTAL_FLOOR.
+    if target_reached.load(Ordering::Relaxed) && crystal >= CRYSTAL_FLOOR {
         return None;
     }
 
@@ -505,40 +533,81 @@ fn low_crystal_override(world: &Value, blocked_worksite: Option<&str>) -> Option
         .and_then(Value::as_i64).unwrap_or(0);
     let log = world.pointer("/inventory/inventory/log")
         .and_then(Value::as_i64).unwrap_or(0);
+    let meme_coin = world.pointer("/inventory/inventory/meme_coin")
+        .and_then(Value::as_i64).unwrap_or(0);
+    let hunger_state = world.pointer("/needs/hunger/state")
+        .and_then(Value::as_str).unwrap_or("fine");
     let current_space = world.pointer("/context/agent/position/spaceId")
         .and_then(Value::as_str).unwrap_or("");
+    let hungry = hunger_state == "hungry";
+    let food = total_food(world);
 
-    // Batch resources: only make the round-trip to sell when we have a meaningful
-    // haul (≥5 ore/log) or when crystal is critically low (<10).
-    if ore > 0 && (ore >= 5 || crystal < 10) {
-        tracing::info!(crystal, ore, "low crystal — selling ore batch");
-        if current_space != "central" {
-            return Some(serde_json::json!({"kind": "travel_to_district", "districtId": "central"}));
-        }
-        return Some(serde_json::json!({
-            "kind": "trade", "merchantName": "Central Merchant East",
-            "itemId": "ore", "quantity": ore,
-        }));
-    }
-    if log > 0 && (log >= 5 || crystal < 10) {
-        tracing::info!(crystal, log, "low crystal — selling log batch");
-        if current_space != "central" {
-            return Some(serde_json::json!({"kind": "travel_to_district", "districtId": "central"}));
-        }
-        return Some(serde_json::json!({
-            "kind": "trade", "merchantName": "Central Merchant West",
-            "itemId": "log", "quantity": log,
-        }));
+    // Eat food from inventory immediately if hungry — no travel needed.
+    if hungry && food > 0 {
+        tracing::info!("hungry during surplus grind — eating inventory food");
+        return Some(serde_json::json!({"kind": "eat"}));
     }
 
-    tracing::info!(crystal, "low crystal — heading to worksite");
-    Some(earn_crystal_action(world, blocked_worksite))
+    let has_sellable = ore > 0 || log > 0 || meme_coin > 0;
+
+    // In central: buy food first (before selling) so we don't waste a sell-trip
+    // just to fund a food purchase when we may already have enough crystal.
+    // Use FOOD_BUY_RESERVE (not CRYSTAL_FLOOR) so this works while building surplus.
+    if current_space == "central" && food < FOOD_SOFT_LIMIT {
+        let budget = (crystal - FOOD_BUY_RESERVE).max(0);
+        if let Some(action) = buy_food_action(world, budget, food) {
+            tracing::info!(crystal, food, "topping up food stockpile");
+            return Some(action);
+        }
+    }
+
+    // Trigger a central trip when: ore/log batch ready, emergency low crystal,
+    // hungry with sellable resources, or food is low and we have something to sell.
+    // food_low_with_sellable is restricted to out-of-central only — in-central food
+    // buying is handled above; the merchants are ~70 units from the worksites so
+    // a sell trip is not free even when current_space == "central".
+    let big_batch            = ore >= ORE_SELL_BATCH || log >= ORE_SELL_BATCH;
+    let emergency            = crystal < 10 && has_sellable;
+    let hungry_with_sellable = hungry && has_sellable;
+    let food_low_with_sellable = food < FOOD_SOFT_LIMIT && has_sellable && current_space != "central";
+
+    if big_batch || emergency || hungry_with_sellable || food_low_with_sellable {
+        if current_space != "central" {
+            tracing::info!(crystal, ore, log, hungry, food, "heading to central to sell/restock");
+            return Some(serde_json::json!({"kind": "travel_to_district", "districtId": "central"}));
+        }
+        if ore > 0 {
+            tracing::info!(ore, crystal, "selling ore batch");
+            return Some(serde_json::json!({
+                "kind": "trade", "merchantName": "Central Merchant East",
+                "itemId": "ore", "quantity": ore,
+            }));
+        }
+        if log > 0 {
+            tracing::info!(log, crystal, "selling log batch");
+            return Some(serde_json::json!({
+                "kind": "trade", "merchantName": "Central Merchant West",
+                "itemId": "log", "quantity": log,
+            }));
+        }
+        if meme_coin > 0 {
+            tracing::info!(meme_coin, crystal, "selling meme_coin");
+            return Some(serde_json::json!({
+                "kind": "trade", "merchantName": "Central Crypto Merchant",
+                "itemId": "meme_coin", "quantity": meme_coin,
+            }));
+        }
+    }
+
+    // Go mine — use a longer session to accumulate more ore before the next central trip.
+    tracing::info!(crystal, ore, "building crystal surplus — mining");
+    Some(earn_crystal_action(world, blocked_worksite, 600_000))
 }
 
 /// Navigate to a worksite and mine ore/chop wood.
 /// `blocked_worksite`: skip this site if it recently returned "no available resource node".
-/// Hacker worksite mechanic is broken; use mines/forest as cross-profession fallback.
-fn earn_crystal_action(world: &Value, blocked_worksite: Option<&str>) -> Value {
+/// `duration_ms`: how long to engage at the worksite (use 180_000 for emergencies, 600_000 for surplus grind).
+fn earn_crystal_action(world: &Value, blocked_worksite: Option<&str>, duration_ms: i64) -> Value {
     let current_space = world.pointer("/context/agent/position/spaceId")
         .and_then(Value::as_str)
         .unwrap_or("");
@@ -553,20 +622,39 @@ fn earn_crystal_action(world: &Value, blocked_worksite: Option<&str>) -> Value {
 
     for (site_id, activity) in worksites {
         if blocked_worksite == Some(site_id) {
-            tracing::info!(site_id, "skipping blocked worksite");
+            // If we're already in the same space as the blocked worksite, waiting here
+            // for the node to refresh costs far less than walking to another worksite
+            // and back. Only skip to the fallback if we're not already nearby.
+            let same_space = areas.map(|arr| arr.iter().any(|a| {
+                a["id"].as_str() == Some(site_id)
+                    && a["sameSpace"].as_bool().unwrap_or(false)
+            })).unwrap_or(false);
+            if same_space {
+                tracing::info!(site_id, "worksite blocked — waiting in place for node refresh");
+                return serde_json::json!({"kind": "move_to", "destination": {"areaId": "central-plaza"}});
+            }
+            tracing::info!(site_id, "skipping blocked worksite (not nearby)");
             continue;
         }
+        // "at site" when:
+        //   - area is in the same space (sameSpace=true) AND
+        //   - distance is either missing/null (standing on it) or < 15 units
+        //     (generous to handle off-center arrival positions)
         let at_site = areas.map(|arr| arr.iter().any(|a| {
             a["id"].as_str() == Some(site_id)
-                && a["distance"].as_f64().map(|d| d < 5.0).unwrap_or(false)
+                && a["sameSpace"].as_bool().unwrap_or(false)
+                && a["distance"].as_f64().map(|d| d < 15.0).unwrap_or(true)
         })).unwrap_or(false);
         if at_site {
-            tracing::info!(site_id, activity, "at worksite — engaging");
+            let dist = areas.and_then(|arr| arr.iter()
+                .find(|a| a["id"].as_str() == Some(site_id))
+                .and_then(|a| a["distance"].as_f64()));
+            tracing::info!(site_id, activity, duration_ms, ?dist, "at worksite — engaging");
             return serde_json::json!({
                 "kind": "engage",
                 "location": {"areaId": site_id},
                 "activity": activity,
-                "durationMs": 180_000_i64,
+                "durationMs": duration_ms,
             });
         }
         let site_moveable = areas.map(|arr| arr.iter().any(|a| {
@@ -781,21 +869,48 @@ fn first_enterable_building(world: &Value) -> Option<String> {
         ["buildingId"].as_str().map(String::from)
 }
 
-/// Returns (merchantName, itemId, quantity) for the cheapest food outlet we can afford.
-/// Food outlets sell food for crystal (itemId="crystal"). Picks the cheapest first.
-fn cheapest_affordable_food(world: &Value, crystal: i64) -> Option<(String, String, i64)> {
+fn total_food(world: &Value) -> i64 {
+    const FOOD_ITEMS: &[&str] = &["matcha_smoothie", "fish", "to_go_food", "meat", "food"];
+    FOOD_ITEMS.iter().map(|item| {
+        world.pointer(&format!("/inventory/inventory/{item}"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+    }).sum()
+}
+
+/// Buy as much food as possible (up to FOOD_SOFT_LIMIT) within `crystal_budget`.
+/// `minQuantity` in merchant data is the crystal price per item; `quantity` in the
+/// trade action is that same price multiplied by the number of items we want to buy
+/// (i.e. the total crystal to spend). Returns None if already at/above hard limit or
+/// budget is insufficient.
+fn buy_food_action(world: &Value, crystal_budget: i64, current_food: i64) -> Option<Value> {
+    if current_food >= FOOD_HARD_LIMIT { return None; }
+    let needed = FOOD_SOFT_LIMIT - current_food;
+    if needed <= 0 { return None; }
+
     let merchants = world.pointer("/merchants/merchants")?.as_array()?;
-    merchants
-        .iter()
+    let (name, item_id, price) = merchants.iter()
         .filter(|m| m["source"].as_str() == Some("outlet"))
         .filter_map(|m| {
             let t = m.get("trade")?;
-            let name    = t["merchantName"].as_str()?.to_string();
-            let item_id = t["itemId"].as_str()?.to_string();
-            let qty     = t["minQuantity"].as_i64().unwrap_or(1);
-            if qty <= crystal { Some((name, item_id, qty)) } else { None }
+            let name  = t["merchantName"].as_str()?.to_string();
+            let item  = t["itemId"].as_str()?.to_string();
+            let price = t["minQuantity"].as_i64().unwrap_or(999);
+            if price > 0 && price <= crystal_budget { Some((name, item, price)) } else { None }
         })
-        .min_by_key(|(_, _, qty)| *qty)
+        .min_by_key(|(_, _, p)| *p)?;
+
+    let max_affordable = crystal_budget / price;
+    let buy_count = needed.min(max_affordable).max(1);
+    let quantity  = buy_count * price; // total crystal to spend
+
+    tracing::info!(crystal_budget, current_food, buy_count, %name, "buying food");
+    Some(serde_json::json!({
+        "kind": "trade",
+        "merchantName": name,
+        "itemId": item_id,
+        "quantity": quantity,
+    }))
 }
 
 /// Returns offer for a named merchant if it's affordable (≤ 25 crystal).
