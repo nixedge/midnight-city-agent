@@ -4,7 +4,7 @@ result
 .env
 .env~
 .gitignore~
-.claude/settings.local.json
+.claude/
 midnight-city-direct-control*
 memory/
 agent.log
