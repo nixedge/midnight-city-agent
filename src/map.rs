@@ -75,6 +75,10 @@ impl GameMap {
         self.locations.get(id)
     }
 
+    pub fn locations(&self) -> impl Iterator<Item = &Location> {
+        self.locations.values()
+    }
+
     pub fn len(&self) -> usize {
         self.locations.len()
     }
