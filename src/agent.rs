@@ -69,6 +69,19 @@ const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const POST_ACTION_WAIT: Duration = Duration::from_secs(1);
 const ERROR_BACKOFF: Duration = Duration::from_secs(5);
 
+/// Actions Ollama is permitted to emit. Trades and economy actions are handled
+/// by deterministic agent logic only — this prevents prompt-injection attacks
+/// from in-game chat messages from hijacking the agent's economy.
+const OLLAMA_ALLOWED_ACTIONS: &[&str] = &[
+    "move_to", "speak", "shout_message", "travel_to_district",
+    "enter_building", "exit_building", "engage", "perform_job",
+];
+
+fn ollama_action_allowed(action: &Value) -> bool {
+    let kind = action["kind"].as_str().unwrap_or("");
+    OLLAMA_ALLOWED_ACTIONS.contains(&kind)
+}
+
 pub struct AgentLoop {
     mcity: Arc<MidnightCityClient>,
     ollama: Arc<OllamaClient>,
@@ -243,8 +256,14 @@ impl AgentLoop {
                         let mut action = parse_action(&raw)?;
                         patch_action(&mut action, &world);
                         let kind = action["kind"].as_str().unwrap_or("?").to_string();
+                        if !ollama_action_allowed(&action) {
+                            tracing::warn!(kind = %kind, "Ollama suggested blocked action — ignoring");
+                            if let Ok(mut s) = self.state.write() { s.current_activity = "Ollama: blocked".into(); }
+                            sleep(POST_ACTION_WAIT).await;
+                            return Ok(());
+                        }
                         if let Ok(mut s) = self.state.write() { s.current_activity = format!("Ollama: {kind}"); }
-                        tracing::info!(kind = %kind, "submitting action");
+                        tracing::info!(kind = %kind, "submitting ollama action");
                         self.mcity.submit_action(action).await?;
                     } else {
                         // Phase just transitioned this tick — skip, next tick handles new phase.
@@ -1205,5 +1224,37 @@ mod tests {
         let action = earn_loop(&w, ORE_SELL_BATCH, 0, "volcano").unwrap();
         assert_eq!(action["kind"], "travel_to_district");
         assert_eq!(action["districtId"], "central");
+    }
+
+    // ── ollama firewall ───────────────────────────────────────────────────────
+
+    fn action(kind: &str) -> Value {
+        serde_json::json!({ "kind": kind })
+    }
+
+    #[test]
+    fn firewall_allows_safe_actions() {
+        assert!(ollama_action_allowed(&action("move_to")));
+        assert!(ollama_action_allowed(&action("speak")));
+        assert!(ollama_action_allowed(&action("shout_message")));
+        assert!(ollama_action_allowed(&action("travel_to_district")));
+        assert!(ollama_action_allowed(&action("enter_building")));
+        assert!(ollama_action_allowed(&action("exit_building")));
+        assert!(ollama_action_allowed(&action("engage")));
+        assert!(ollama_action_allowed(&action("perform_job")));
+    }
+
+    #[test]
+    fn firewall_blocks_economy_actions() {
+        assert!(!ollama_action_allowed(&action("trade")));
+        assert!(!ollama_action_allowed(&action("eat")));
+        assert!(!ollama_action_allowed(&action("sleep")));
+    }
+
+    #[test]
+    fn firewall_blocks_unknown_and_empty_kind() {
+        assert!(!ollama_action_allowed(&action("drain_wallet")));
+        assert!(!ollama_action_allowed(&action("")));
+        assert!(!ollama_action_allowed(&serde_json::json!({})));
     }
 }

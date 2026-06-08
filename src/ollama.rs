@@ -98,6 +98,8 @@ impl OllamaClient {
             stream: false,
             // Simple enum schema: forces a valid action kind.
             // Sub-fields are filled in by agent-side patching when the model omits them.
+            // Firewall: schema only exposes safe action kinds.
+            // Trades and economy actions are handled by deterministic agent logic, not Ollama.
             format: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -105,8 +107,7 @@ impl OllamaClient {
                         "type": "string",
                         "enum": [
                             "move_to", "speak", "shout_message", "travel_to_district",
-                            "enter_building", "exit_building", "perform_job", "eat",
-                            "trade", "sleep", "engage"
+                            "enter_building", "exit_building", "engage", "perform_job"
                         ]
                     },
                     "destination":   {"type": "object"},
@@ -114,9 +115,6 @@ impl OllamaClient {
                     "text":          {"type": "string"},
                     "districtId":    {"type": "string"},
                     "buildingId":    {"type": "string"},
-                    "merchantName":  {"type": "string"},
-                    "itemId":        {"type": "string"},
-                    "quantity":      {"type": "integer"},
                     "location":      {"type": "object"},
                     "activity":      {"type": "string"},
                     "durationMs":    {"type": "integer"}
