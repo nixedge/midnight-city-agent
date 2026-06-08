@@ -110,3 +110,100 @@ pub fn parse_command(input: &str) -> Option<Command> {
 
     Some(Command::Unknown(s.to_string()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{AgentMode, TaskKind};
+
+    fn action_kind(cmd: &str) -> String {
+        match parse_command(cmd) {
+            Some(Command::GameAction(v)) => v["kind"].as_str().unwrap_or("").to_string(),
+            _ => String::new(),
+        }
+    }
+
+    fn is_mode(cmd: &str, expected: &AgentMode) -> bool {
+        matches!(parse_command(cmd), Some(Command::SetMode(ref m)) if m == expected)
+    }
+
+    #[test]
+    fn empty_input_returns_none() {
+        assert!(parse_command("").is_none());
+        assert!(parse_command("   ").is_none());
+    }
+
+    #[test]
+    fn mode_commands() {
+        assert!(is_mode("auto",       &AgentMode::Auto));
+        assert!(is_mode("manual",     &AgentMode::Manual));
+        assert!(is_mode("task stock", &AgentMode::Task(TaskKind::StockOre)));
+        assert!(is_mode("task ore",   &AgentMode::Task(TaskKind::StockOre)));
+        assert!(is_mode("task food",  &AgentMode::Task(TaskKind::BuyFood)));
+    }
+
+    #[test]
+    fn navigation_commands() {
+        assert_eq!(action_kind("go central"), "travel_to_district");
+        assert_eq!(action_kind("go mines"),   "move_to");
+        assert_eq!(action_kind("go mine"),    "move_to");
+    }
+
+    #[test]
+    fn action_commands() {
+        assert_eq!(action_kind("eat"),      "eat");
+        assert_eq!(action_kind("mine"),     "engage");
+        assert_eq!(action_kind("work"),     "engage");
+        assert_eq!(action_kind("sell ore"), "trade");
+        assert_eq!(action_kind("sell meme"),"trade");
+        assert_eq!(action_kind("exit"),     "exit_building");
+    }
+
+    #[test]
+    fn enter_building() {
+        match parse_command("enter my-building") {
+            Some(Command::GameAction(v)) => {
+                assert_eq!(v["kind"], "enter_building");
+                assert_eq!(v["buildingId"], "my-building");
+            }
+            _ => panic!("expected GameAction"),
+        }
+    }
+
+    #[test]
+    fn say_and_shout() {
+        match parse_command("say hello world") {
+            Some(Command::GameAction(v)) => {
+                assert_eq!(v["kind"], "shout_message");
+                assert_eq!(v["text"], "hello world");
+            }
+            _ => panic!("expected GameAction"),
+        }
+        assert_eq!(action_kind("shout hello"), "shout_message");
+    }
+
+    #[test]
+    fn raw_json_passthrough() {
+        let json = r#"{"kind":"eat"}"#;
+        match parse_command(json) {
+            Some(Command::GameAction(v)) => assert_eq!(v["kind"], "eat"),
+            _ => panic!("expected GameAction from raw JSON"),
+        }
+    }
+
+    #[test]
+    fn invalid_json_returns_unknown() {
+        match parse_command("{bad json}") {
+            Some(Command::Unknown(_)) => {}
+            _ => panic!("expected Unknown for invalid JSON"),
+        }
+    }
+
+    #[test]
+    fn unrecognised_command_returns_unknown() {
+        match parse_command("dance") {
+            Some(Command::Unknown(s)) => assert_eq!(s, "dance"),
+            _ => panic!("expected Unknown"),
+        }
+    }
+}

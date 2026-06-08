@@ -146,3 +146,39 @@ pub fn is_model_missing(e: &anyhow::Error) -> bool {
     let msg = e.to_string().to_lowercase();
     msg.contains("not found") || msg.contains("pull it") || msg.contains("404")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn err(msg: &str) -> anyhow::Error {
+        anyhow::anyhow!("{}", msg)
+    }
+
+    #[test]
+    fn model_missing_detects_not_found() {
+        assert!(is_model_missing(&err("model not found")));
+        assert!(is_model_missing(&err("404 Not Found")));
+        assert!(is_model_missing(&err("please pull it first")));
+    }
+
+    #[test]
+    fn model_missing_ignores_other_errors() {
+        assert!(!is_model_missing(&err("connection refused")));
+        assert!(!is_model_missing(&err("timeout")));
+        assert!(!is_model_missing(&err("500 Internal Server Error")));
+    }
+
+    #[test]
+    fn message_constructors() {
+        let s = Message::system("sys");
+        assert_eq!(s.role, "system");
+        assert_eq!(s.content, "sys");
+
+        let u = Message::user("usr");
+        assert_eq!(u.role, "user");
+
+        let a = Message::assistant("ast");
+        assert_eq!(a.role, "assistant");
+    }
+}

@@ -3,6 +3,11 @@ name = "midnight-city-agent"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
+description = "Autonomous survival agent for the Midnight City browser-based multi-agent game, with a ratatui TUI and Ollama LLM integration"
+authors = ["NixEdge, LLC"]
+keywords = ["game", "agent", "llm", "ollama", "tui"]
+categories = ["games", "command-line-utilities"]
+readme = "README.md"
 
 [dependencies]
 anyhow = "1"

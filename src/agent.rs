@@ -1071,3 +1071,139 @@ fn require_kind(v: Value) -> Result<Value> {
     }
     Ok(v)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ── total_food ────────────────────────────────────────────────────────────
+
+    fn world_with_food(to_go: i64, meat: i64, fish: i64, matcha: i64) -> Value {
+        serde_json::json!({
+            "inventory": {
+                "inventory": {
+                    "to_go_food": to_go,
+                    "meat": meat,
+                    "fish": fish,
+                    "matcha_smoothie": matcha
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn total_food_sums_all_types() {
+        let w = world_with_food(10, 5, 3, 7);
+        assert_eq!(total_food(&w), 25);
+    }
+
+    #[test]
+    fn total_food_zero_when_empty() {
+        let w = world_with_food(0, 0, 0, 0);
+        assert_eq!(total_food(&w), 0);
+    }
+
+    // ── needs_food_topup ──────────────────────────────────────────────────────
+
+    #[test]
+    fn needs_food_topup_true_when_any_below_soft_limit() {
+        let w = world_with_food(25, 25, 25, 24); // matcha one short
+        assert!(needs_food_topup(&w));
+    }
+
+    #[test]
+    fn needs_food_topup_false_when_all_at_limit() {
+        let w = world_with_food(25, 25, 25, 25);
+        assert!(!needs_food_topup(&w));
+    }
+
+    #[test]
+    fn needs_food_topup_false_when_all_above_limit() {
+        let w = world_with_food(50, 50, 50, 50);
+        assert!(!needs_food_topup(&w));
+    }
+
+    // ── parse_action ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn parse_action_accepts_bare_json() {
+        let v = parse_action(r#"{"kind":"eat"}"#).unwrap();
+        assert_eq!(v["kind"], "eat");
+    }
+
+    #[test]
+    fn parse_action_strips_markdown_fence() {
+        let v = parse_action("```json\n{\"kind\":\"eat\"}\n```").unwrap();
+        assert_eq!(v["kind"], "eat");
+    }
+
+    #[test]
+    fn parse_action_strips_bare_fence() {
+        let v = parse_action("```\n{\"kind\":\"eat\"}\n```").unwrap();
+        assert_eq!(v["kind"], "eat");
+    }
+
+    #[test]
+    fn parse_action_errors_on_missing_kind() {
+        assert!(parse_action(r#"{"destination":"somewhere"}"#).is_err());
+    }
+
+    #[test]
+    fn parse_action_errors_on_invalid_json() {
+        assert!(parse_action("not json at all").is_err());
+    }
+
+    // ── strip_json_fence ──────────────────────────────────────────────────────
+
+    #[test]
+    fn strip_fence_json_prefix() {
+        assert_eq!(strip_json_fence("```json\nhello\n```"), Some("hello"));
+    }
+
+    #[test]
+    fn strip_fence_bare_prefix() {
+        assert_eq!(strip_json_fence("```\nhello\n```"), Some("hello"));
+    }
+
+    #[test]
+    fn strip_fence_no_match() {
+        assert_eq!(strip_json_fence("hello"), None);
+    }
+
+    // ── earn_loop ─────────────────────────────────────────────────────────────
+
+    fn world_with_inventory(space: &str, ore: i64, meme: i64) -> Value {
+        serde_json::json!({
+            "context": {"agent": {"position": {"spaceId": space}}},
+            "inventory": {"inventory": {"ore": ore, "meme_coin": meme, "crystal": 100}},
+            "areas": {"areas": []},
+            "navigation_options": {"travelDistricts": []}
+        })
+    }
+
+    #[test]
+    fn earn_loop_mines_when_ore_below_batch() {
+        let w = world_with_inventory("central", ORE_SELL_BATCH - 1, 0);
+        let action = earn_loop(&w, ORE_SELL_BATCH - 1, 0, "central");
+        // Should mine, not sell
+        let kind = action.as_ref().map(|v| v["kind"].as_str().unwrap_or("")).unwrap_or("");
+        assert_ne!(kind, "trade", "should be mining, not trading, got: {action:?}");
+    }
+
+    #[test]
+    fn earn_loop_sells_when_ore_at_batch() {
+        let w = world_with_inventory("central", ORE_SELL_BATCH, 0);
+        let action = earn_loop(&w, ORE_SELL_BATCH, 0, "central").unwrap();
+        assert_eq!(action["kind"], "trade");
+        assert_eq!(action["itemId"], "ore");
+        assert_eq!(action["quantity"], ORE_SELL_BATCH);
+    }
+
+    #[test]
+    fn earn_loop_travels_to_central_when_elsewhere_with_sellable_ore() {
+        let w = world_with_inventory("volcano", ORE_SELL_BATCH, 0);
+        let action = earn_loop(&w, ORE_SELL_BATCH, 0, "volcano").unwrap();
+        assert_eq!(action["kind"], "travel_to_district");
+        assert_eq!(action["districtId"], "central");
+    }
+}

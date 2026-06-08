@@ -137,3 +137,67 @@ impl AppState {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase_labels() {
+        assert_eq!(Phase::Tools.label(),  "TOOLS");
+        assert_eq!(Phase::Food.label(),   "FOOD");
+        assert_eq!(Phase::Normal.label(), "NORMAL");
+    }
+
+    #[test]
+    fn mode_label_auto_reflects_phase() {
+        let mut s = AppState::new();
+        s.mode  = AgentMode::Auto;
+        s.phase = Phase::Tools;
+        assert_eq!(s.mode_label(), "AUTO:TOOLS");
+        s.phase = Phase::Food;
+        assert_eq!(s.mode_label(), "AUTO:FOOD");
+        s.phase = Phase::Normal;
+        assert_eq!(s.mode_label(), "AUTO");
+    }
+
+    #[test]
+    fn mode_label_manual_and_tasks() {
+        let mut s = AppState::new();
+        s.mode = AgentMode::Manual;
+        assert_eq!(s.mode_label(), "MANUAL");
+        s.mode = AgentMode::Task(TaskKind::StockOre);
+        assert_eq!(s.mode_label(), "TASK:STOCK");
+        s.mode = AgentMode::Task(TaskKind::BuyFood);
+        assert_eq!(s.mode_label(), "TASK:FOOD");
+    }
+
+    #[test]
+    fn push_log_respects_capacity() {
+        let mut s = AppState::new();
+        for i in 0..=(LOG_CAPACITY + 10) {
+            s.push_log(LogLevel::Info, format!("msg {i}"));
+        }
+        assert_eq!(s.log_entries.len(), LOG_CAPACITY);
+    }
+
+    #[test]
+    fn push_log_newest_first() {
+        let mut s = AppState::new();
+        s.push_log(LogLevel::Info, "first".into());
+        s.push_log(LogLevel::Info, "second".into());
+        assert_eq!(s.log_entries.front().unwrap().message, "second");
+        assert_eq!(s.log_entries.back().unwrap().message, "first");
+    }
+
+    #[test]
+    fn new_state_defaults() {
+        let s = AppState::new();
+        assert_eq!(s.phase, Phase::Tools);
+        assert_eq!(s.mode, AgentMode::Auto);
+        assert!(!s.buying_sentinel);
+        assert_eq!(s.crystal, 0);
+        assert_eq!(s.ore, 0);
+        assert!(s.log_entries.is_empty());
+    }
+}

@@ -176,3 +176,155 @@ impl GameMap {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_map() -> GameMap {
+        let areas = serde_json::json!({
+            "areas": [
+                {
+                    "id": "central-plaza",
+                    "name": "Central Plaza",
+                    "anchor": {"spaceId": "central", "x": 0.0, "y": 0.0},
+                    "kind": "plaza"
+                },
+                {
+                    "id": "mines-worksite",
+                    "name": "Mines",
+                    "anchor": {"spaceId": "central", "x": 30.0, "y": 40.0},
+                    "kind": "worksite"
+                },
+                {
+                    "id": "volcano-peak",
+                    "name": "Volcano Peak",
+                    "anchor": {"spaceId": "volcano", "x": 50.0, "y": 50.0},
+                    "kind": "worksite"
+                }
+            ]
+        });
+        let merchants = serde_json::json!({
+            "merchants": [
+                {
+                    "trade": {
+                        "merchantName": "Central Merchant East",
+                        "itemId": "crystal"
+                    },
+                    "position": {"spaceId": "central", "x": 80.0, "y": 60.0}
+                }
+            ]
+        });
+        GameMap::build(&areas, &merchants)
+    }
+
+    #[test]
+    fn dist_same_space() {
+        let map = test_map();
+        // 3-4-5 triangle: sqrt(30² + 40²) = 50
+        let d = map.dist("central-plaza", "mines-worksite").expect("same space");
+        assert!((d - 50.0).abs() < 1e-6, "expected 50.0, got {d}");
+    }
+
+    #[test]
+    fn dist_different_spaces_returns_none() {
+        let map = test_map();
+        assert!(map.dist("central-plaza", "volcano-peak").is_none());
+    }
+
+    #[test]
+    fn dist_unknown_location_returns_none() {
+        let map = test_map();
+        assert!(map.dist("central-plaza", "nowhere").is_none());
+    }
+
+    #[test]
+    fn plan_stops_nearest_neighbour() {
+        let map = test_map();
+        // From central-plaza (0,0):
+        //   mines-worksite (30,40) is 50 units away
+        //   Central Merchant East (80,60) is 100 units away
+        // Greedy should pick mines first, then merchant.
+        let order = map.plan_stops("central-plaza", &["Central Merchant East", "mines-worksite"]);
+        assert_eq!(order, vec!["mines-worksite", "Central Merchant East"]);
+    }
+
+    #[test]
+    fn plan_stops_empty_returns_empty() {
+        let map = test_map();
+        assert!(map.plan_stops("central-plaza", &[]).is_empty());
+    }
+
+    #[test]
+    fn plan_stops_cross_space_placed_last() {
+        let map = test_map();
+        // volcano-peak is in a different space — treated as infinitely far.
+        let order = map.plan_stops("central-plaza", &["volcano-peak", "mines-worksite"]);
+        assert_eq!(order[0], "mines-worksite");
+        assert_eq!(order[1], "volcano-peak");
+    }
+
+    #[test]
+    fn route_cost_known_path() {
+        let map = test_map();
+        // plaza→mines = 50, mines→merchant = sqrt((80-30)²+(60-40)²) = sqrt(2500+400) ≈ 53.85
+        let cost = map.route_cost(&["central-plaza", "mines-worksite", "Central Merchant East"]);
+        assert!(cost > 103.0 && cost < 104.0, "unexpected cost {cost}");
+    }
+
+    #[test]
+    fn route_cost_cross_space_leg_skipped() {
+        let map = test_map();
+        // plaza→volcano is cross-space, so that leg is skipped (dist returns None).
+        let cost = map.route_cost(&["central-plaza", "volcano-peak"]);
+        assert_eq!(cost, 0.0);
+    }
+
+    #[test]
+    fn action_to_same_space_gives_move_to() {
+        let map = test_map();
+        let action = map.action_to("mines-worksite", "central");
+        assert_eq!(action["kind"], "move_to");
+        assert_eq!(action["destination"]["areaId"], "mines-worksite");
+    }
+
+    #[test]
+    fn action_to_different_space_gives_travel() {
+        let map = test_map();
+        let action = map.action_to("volcano-peak", "central");
+        assert_eq!(action["kind"], "travel_to_district");
+        assert_eq!(action["districtId"], "volcano");
+    }
+
+    #[test]
+    fn action_to_unknown_target_gives_move_to_fallback() {
+        let map = test_map();
+        let action = map.action_to("nowhere", "central");
+        assert_eq!(action["kind"], "move_to");
+        assert_eq!(action["destination"]["areaId"], "nowhere");
+    }
+
+    #[test]
+    fn navigation_context_lists_nearby_locations() {
+        let map = test_map();
+        let ctx = map.navigation_context("central-plaza", "central", 10);
+        assert!(ctx.contains("mines-worksite") || ctx.contains("Mines"), "got: {ctx}");
+        assert!(ctx.contains("Central Merchant East"), "got: {ctx}");
+        // volcano-peak is in a different space — should not appear
+        assert!(!ctx.contains("volcano"), "got: {ctx}");
+    }
+
+    #[test]
+    fn navigation_context_unknown_origin_returns_error_string() {
+        let map = test_map();
+        let ctx = map.navigation_context("nowhere", "central", 10);
+        assert!(ctx.contains("nowhere"), "got: {ctx}");
+    }
+
+    #[test]
+    fn len_counts_all_locations() {
+        let map = test_map();
+        // 3 areas + 1 merchant = 4
+        assert_eq!(map.len(), 4);
+    }
+}
